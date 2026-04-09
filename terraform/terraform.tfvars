@@ -1,0 +1,7 @@
+acr_name            = "bgacr123xyz"
+app_name            = "bg-app-123xyz"
+resource_group_name = "rg-blue-green-demo"
+location            = "East US"
+app_service_sku     = "S1"
+acr_sku             = "Basic"
+project_name        = "bgdemo"

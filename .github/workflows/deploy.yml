@@ -1,0 +1,241 @@
+###############################################################################
+# .github/workflows/deploy.yml
+# Blue-Green CI/CD Pipeline
+#
+# Trigger : push to main
+# Jobs    : build → deploy-green → smoke-test → swap → notify
+###############################################################################
+
+name: 🚀 Blue-Green Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:   # allow manual trigger
+
+env:
+  IMAGE_NAME: blue-green-app
+
+jobs:
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 1 — BUILD & PUSH Docker image to ACR
+# ─────────────────────────────────────────────────────────────────────────────
+  build:
+    name: 🔨 Build & Push to ACR
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate image tag (short SHA)
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::8}"
+          echo "image_tag=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "📦 Image tag: ${SHORT_SHA}"
+
+      - name: Log in to Azure Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.ACR_LOGIN_SERVER }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Set up Docker Buildx (for caching)
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          push: true
+          tags: |
+            ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.image_tag }}
+            ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:latest
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: Summary
+        run: |
+          echo "## 📦 Docker Build" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Image**: \`${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.image_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Commit**: \`${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 2 — DEPLOY to Green (staging) slot
+# ─────────────────────────────────────────────────────────────────────────────
+  deploy-green:
+    name: 🟢 Deploy to Green Slot
+    runs-on: ubuntu-latest
+    needs: build
+    environment: staging    # requires environment protection rules in GitHub
+
+    steps:
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Update Green slot image
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name:    ${{ secrets.AZURE_WEBAPP_NAME }}
+          slot-name:   green
+          images:      ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${{ needs.build.outputs.image_tag }}
+
+      - name: Set APP_VERSION on Green slot
+        run: |
+          az webapp config appsettings set \
+            --resource-group "${{ secrets.AZURE_RESOURCE_GROUP }}" \
+            --name           "${{ secrets.AZURE_WEBAPP_NAME }}" \
+            --slot           green \
+            --settings       APP_VERSION="${{ needs.build.outputs.image_tag }}"
+
+      - name: Wait for Green slot to warm up
+        run: |
+          echo "⏳ Waiting 30 seconds for Green slot to initialize..."
+          sleep 30
+
+      - name: Summary
+        run: |
+          echo "## 🟢 Green Slot Deployed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Version**: \`${{ needs.build.outputs.image_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Slot URL**: https://${{ secrets.AZURE_WEBAPP_NAME }}-green.azurewebsites.net" >> "$GITHUB_STEP_SUMMARY"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 3 — SMOKE TESTS against Green slot
+# ─────────────────────────────────────────────────────────────────────────────
+  smoke-test:
+    name: 🧪 Smoke Tests (Green)
+    runs-on: ubuntu-latest
+    needs: deploy-green
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Make smoke test executable
+        run: chmod +x tests/smoke_test.sh
+
+      - name: Run smoke tests against Green slot
+        env:
+          BASE_URL: "https://${{ secrets.AZURE_WEBAPP_NAME }}-green.azurewebsites.net"
+          APP_VERSION: ${{ needs.build.outputs.image_tag }}
+        run: |
+          ./tests/smoke_test.sh
+
+      - name: Summary on success
+        if: success()
+        run: |
+          echo "## ✅ Smoke Tests Passed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- All health checks returned HTTP 200" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Green slot is healthy and ready to receive production traffic" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summary on failure
+        if: failure()
+        run: |
+          echo "## ❌ Smoke Tests FAILED" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Slot swap was **NOT** performed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Green slot remains isolated — production (Blue) unaffected" >> "$GITHUB_STEP_SUMMARY"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 4 — SLOT SWAP  Green → Blue (production)
+# ─────────────────────────────────────────────────────────────────────────────
+  swap:
+    name: 🔁 Slot Swap → Production
+    runs-on: ubuntu-latest
+    needs: smoke-test
+    environment: production   # optional: require manual approval before swap
+
+    steps:
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Perform slot swap (Green → Blue)
+        run: |
+          echo "🔄 Swapping Green slot to production..."
+          az webapp deployment slot swap \
+            --resource-group "${{ secrets.AZURE_RESOURCE_GROUP }}" \
+            --name           "${{ secrets.AZURE_WEBAPP_NAME }}" \
+            --slot           green \
+            --target-slot    production
+
+      - name: Verify production health after swap
+        run: |
+          echo "⏳ Giving production 15 seconds to stabilize..."
+          sleep 15
+          PROD_URL="https://${{ secrets.AZURE_WEBAPP_NAME }}.azurewebsites.net/health"
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$PROD_URL")
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "❌ Production health check failed after swap (HTTP $HTTP_STATUS)!"
+            echo "🔙 Initiating automatic rollback..."
+            az webapp deployment slot swap \
+              --resource-group "${{ secrets.AZURE_RESOURCE_GROUP }}" \
+              --name           "${{ secrets.AZURE_WEBAPP_NAME }}" \
+              --slot           green \
+              --target-slot    production
+            exit 1
+          fi
+          echo "✅ Production is healthy (HTTP $HTTP_STATUS)"
+
+      - name: Summary
+        run: |
+          echo "## 🎉 Slot Swap Complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Production URL**: https://${{ secrets.AZURE_WEBAPP_NAME }}.azurewebsites.net" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Version live**: \`${{ needs.build.outputs.image_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Timestamp**: $(date -u)" >> "$GITHUB_STEP_SUMMARY"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 5 — NOTIFY  (commit comment with full deployment summary)
+# ─────────────────────────────────────────────────────────────────────────────
+  notify:
+    name: 📣 Deployment Summary
+    runs-on: ubuntu-latest
+    needs: [build, swap]
+    if: always()   # run even if swap failed, to report status
+
+    steps:
+      - name: Post deployment summary to commit
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const swapResult  = '${{ needs.swap.result }}';
+            const imageTag    = '${{ needs.build.outputs.image_tag }}';
+            const appName     = '${{ secrets.AZURE_WEBAPP_NAME }}';
+            const icon        = swapResult === 'success' ? '✅' : '❌';
+            const statusText  = swapResult === 'success' ? 'Deployment Succeeded' : 'Deployment FAILED';
+
+            const body = `
+            ## ${icon} Blue-Green ${statusText}
+
+            | Field | Value |
+            |---|---|
+            | **Image Tag** | \`${imageTag}\` |
+            | **Production URL** | https://${appName}.azurewebsites.net |
+            | **Green (Staging) URL** | https://${appName}-green.azurewebsites.net |
+            | **Swap Status** | ${swapResult} |
+            | **Workflow Run** | [View run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |
+            | **Triggered by** | @${{ github.actor }} |
+            | **Commit** | \`${{ github.sha }}\` |
+            `;
+
+            await github.rest.repos.createCommitComment({
+              owner:      context.repo.owner,
+              repo:       context.repo.repo,
+              commit_sha: context.sha,
+              body:       body.trim(),
+            });
+
+      - name: Final step summary
+        run: |
+          echo "## 📣 Notification posted to commit ${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
